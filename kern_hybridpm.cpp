@@ -351,7 +351,38 @@ static int xpL12Ctl SYSCTL_HANDLER_ARGS {   // sudo sysctl -w debug.hybridpm.l12
 	IOLog("HybridPM: NVMe link L1.2 %s -> status %d\n", v ? "enable" : "restore", gXpL12Status);
 	return gXpL12Status > 0 ? 0 : EIO;
 }
+// ─── Local experiment: MSR_PKG_CST_CONFIG_CONTROL (0xE2) ────────────────────────────────────────────────────────
+// Read-only: debug.hybridpm.e2 = per-CPU raw values. Explicit trigger: debug.hybridpm.pkglimit = N writes bits[3:0]
+// on every CPU (0 C0/C1, 1 C2, 2 C3, 3 C6, 4 C7, 5 C7S, 6 C8, 7 C9, 8 C10). Refused if the CFG lock (bit 15) is set.
+static uint64_t gXpE2[32]; static volatile int gXpE2Limit = -1; static volatile int gXpE2Locked = 0;
+static void xpE2ReadOne(void *) { const int c = cpu_number(); if (c >= 0 && c < 32) gXpE2[c] = xpRdmsr(0xE2); }
+static void xpE2WriteOne(void *) {
+	const uint64_t v = xpRdmsr(0xE2);
+	if (v & (1ULL << 15)) { gXpE2Locked = 1; return; }
+	if (gXpE2Limit >= 0 && gXpE2Limit <= 8) xpWrmsr(0xE2, (v & ~0xFULL) | (uint64_t)gXpE2Limit);
+}
+static int xpE2 SYSCTL_HANDLER_ARGS {
+	if (proc_suser(req->p) != 0) return EPERM;
+	bzero(gXpE2, sizeof(gXpE2)); mp_rendezvous_no_intrs(xpE2ReadOne, nullptr);
+	return SYSCTL_OUT(req, gXpE2, sizeof(gXpE2));
+}
+static int gXpPkgLimit = -1;
+static int xpPkgLimitCtl SYSCTL_HANDLER_ARGS {   // sudo sysctl -w debug.hybridpm.pkglimit=N
+	int v = gXpPkgLimit;
+	int err = SYSCTL_OUT(req, &v, sizeof(v));
+	if (err || !req->newptr) return err;
+	if (proc_suser(req->p) != 0) return EPERM;
+	if ((err = SYSCTL_IN(req, &v, sizeof(v)))) return err;
+	if (v < 0 || v > 8) return EINVAL;
+	gXpE2Locked = 0; gXpE2Limit = v; mp_rendezvous_no_intrs(xpE2WriteOne, nullptr);
+	if (gXpE2Locked) return EPERM;
+	gXpPkgLimit = v;
+	IOLog("HybridPM: MSR 0xE2 package C-state limit -> %d\n", v);
+	return 0;
+}
 SYSCTL_NODE(_debug, OID_AUTO, hybridpm, CTLFLAG_RW, 0, "HybridPM (XE-PM)");
+SYSCTL_PROC(_debug_hybridpm, OID_AUTO, e2, CTLTYPE_OPAQUE | CTLFLAG_RD, nullptr, 0, xpE2, "S", "per-CPU MSR 0xE2 (root, read only)");
+SYSCTL_PROC(_debug_hybridpm, OID_AUTO, pkglimit, CTLTYPE_INT | CTLFLAG_RW, nullptr, 0, xpPkgLimitCtl, "I", "write MSR 0xE2[3:0] on all CPUs (root, explicit)");
 SYSCTL_PROC(_debug_hybridpm, OID_AUTO, l1ss, CTLTYPE_STRING | CTLFLAG_RD, nullptr, 0, xpL1ss, "A", "NVMe link L1SS report (root, read only)");
 SYSCTL_PROC(_debug_hybridpm, OID_AUTO, l12, CTLTYPE_INT | CTLFLAG_RW, nullptr, 0, xpL12Ctl, "I", "NVMe link L1.2 experiment: 1 enable, 0 restore (root)");
 SYSCTL_INT(_debug_hybridpm, OID_AUTO, l12_status, CTLFLAG_RD, &gXpL12Status, 0, "last L1.2 result (1 on, 2 restored, <0 refused)");
@@ -393,6 +424,8 @@ void hpmInstall(KernelPatcher &patcher) {
 	sysctl_register_oid(&sysctl__debug_hybridpm_l1ss);
 	sysctl_register_oid(&sysctl__debug_hybridpm_l12);
 	sysctl_register_oid(&sysctl__debug_hybridpm_l12_status);
+	sysctl_register_oid(&sysctl__debug_hybridpm_e2);
+	sysctl_register_oid(&sysctl__debug_hybridpm_pkglimit);
 	if (checkKernelArgument("-nohpm")) return;
 	gXpOn = true;
 	int e = 0;
