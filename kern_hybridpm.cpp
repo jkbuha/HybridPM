@@ -234,7 +234,127 @@ static int xpSensors SYSCTL_HANDLER_ARGS {
 	return SYSCTL_OUT(req, &gXpSens, sizeof(gXpSens));
 }
 
+// ─── Local experiment: ASPM L1.1/L1.2 + CLKREQ on the NVMe link (00:06.0 -> 01:00.0) ─────────────────────────────
+// Read-only report: debug.hybridpm.l1ss. Explicit trigger only: debug.hybridpm.l12 = 1 (enable) / 0 (restore saved).
+// Sequence after Linux drivers/pci/pcie/aspm.c (aspm_calc_l12_info, pcie_config_aspm_link, pcie_set_clkpm).
+struct XpLink { IOPCIDevice *dev; uint8_t cap; uint32_t l1ss; };
+static IOPCIDevice *xpFindPci(uint8_t bus, uint8_t devn, uint8_t fn) {
+	IOPCIDevice *found = nullptr;
+	OSIterator *it = IOService::getMatchingServices(IOService::serviceMatching("IOPCIDevice"));
+	if (!it) return nullptr;
+	while (auto *o = it->getNextObject()) {
+		auto *d = OSDynamicCast(IOPCIDevice, o);
+		if (d && d->getBusNumber() == bus && d->getDeviceNumber() == devn && d->getFunctionNumber() == fn) { found = d; break; }
+	}
+	it->release();
+	return found;   // registry-owned and live for the device's lifetime; used immediately under the sysctl
+}
+static uint32_t xpExtCap(IOPCIDevice *d, uint16_t id) {   // manual walk of extended config space (0x100..0xFFF)
+	uint32_t off = 0x100;
+	for (int i = 0; i < 48 && off >= 0x100 && off < 0x1000; ++i) {
+		const uint32_t h = d->configRead32(off);
+		if (!h || h == 0xFFFFFFFFU) return 0;
+		if ((h & 0xFFFF) == id) return off;
+		off = (h >> 20) & 0xFFC;
+	}
+	return 0;
+}
+static bool xpLink(uint8_t bus, uint8_t devn, uint8_t fn, XpLink &l) {
+	l = {}; l.dev = xpFindPci(bus, devn, fn);
+	if (!l.dev || !l.dev->findPCICapability(kIOPCIPCIExpressCapability, &l.cap) || !l.cap) return false;
+	l.l1ss = xpExtCap(l.dev, 0x1E);
+	return true;
+}
+static char gXpL1ssText[2048];
+static int xpL1ss SYSCTL_HANDLER_ARGS {
+	if (proc_suser(req->p) != 0) return EPERM;
+	size_t n = 0; gXpL1ssText[0] = 0;
+	const uint8_t addrs[2][3] {{0, 6, 0}, {1, 0, 0}};
+	for (auto &a : addrs) {
+		XpLink l; int w;
+		if (!xpLink(a[0], a[1], a[2], l)) w = snprintf(gXpL1ssText + n, sizeof(gXpL1ssText) - n, "%02x:%02x.%x not found / no PCIe cap\n", a[0], a[1], a[2]);
+		else {
+			auto *d = l.dev; const uint8_t c = l.cap;
+			const uint32_t ltr = xpExtCap(d, 0x18);
+			w = snprintf(gXpL1ssText + n, sizeof(gXpL1ssText) - n,
+				"%02x:%02x.%x id %08x lnkcap %08x lnkctl %04x devcap2 %08x devctl2 %04x l1ss@%03x cap %08x ctl1 %08x ctl2 %08x ltr@%03x %08x\n",
+				a[0], a[1], a[2], d->configRead32(0), d->configRead32(c + 0x0C), d->configRead16(c + 0x10),
+				d->configRead32(c + 0x24), d->configRead16(c + 0x28), l.l1ss,
+				l.l1ss ? d->configRead32(l.l1ss + 4) : 0, l.l1ss ? d->configRead32(l.l1ss + 8) : 0, l.l1ss ? d->configRead32(l.l1ss + 0xC) : 0,
+				ltr, ltr ? d->configRead32(ltr + 4) : 0);
+		}
+		if (w > 0) n += (size_t)w;
+	}
+	return SYSCTL_OUT(req, gXpL1ssText, n + 1);
+}
+static int gXpL12 = 0, gXpL12Status = 0;   // status: 0 none, 1 enabled, 2 restored, negative = refused (reason)
+static uint16_t gXpSavedLnk[2]; static uint32_t gXpSavedCtl1[2], gXpSavedCtl2[2]; static bool gXpSaved = false;
+static uint32_t xpTpoUs(uint32_t cap) {   // T_POWER_ON from L1SS capability: scale [17:16] 2/10/100 us, value [23:19]
+	static const uint32_t mult[4] {2, 10, 100, 0};
+	return ((cap >> 19) & 0x1F) * mult[(cap >> 16) & 3];
+}
+static int xpL12Apply(bool on) {
+	XpLink up, dn;
+	if (!xpLink(0, 6, 0, up) || !xpLink(1, 0, 0, dn)) return -1;
+	if (!up.l1ss || !dn.l1ss) return -2;
+	IOPCIDevice *dv[2] {up.dev, dn.dev}; const uint8_t cp[2] {up.cap, dn.cap}; const uint32_t ls[2] {up.l1ss, dn.l1ss};
+	auto setL1 = [&](int i, bool en) {   // LNKCTL ASPM control [1:0]: 2 = L1
+		const uint16_t v = dv[i]->configRead16(cp[i] + 0x10);
+		dv[i]->configWrite16(cp[i] + 0x10, (uint16_t)((v & ~3U) | (en ? 2U : 0U)));
+	};
+	if (!on) {
+		if (!gXpSaved) return -3;
+		setL1(1, false); setL1(0, false);                          // L1 off: downstream first
+		for (int i = 1; i >= 0; --i) { dv[i]->configWrite32(ls[i] + 8, gXpSavedCtl1[i] & ~0xFU); dv[i]->configWrite32(ls[i] + 0xC, gXpSavedCtl2[i]); }
+		for (int i = 0; i < 2; ++i) dv[i]->configWrite32(ls[i] + 8, gXpSavedCtl1[i]);   // original enables, upstream first
+		for (int i = 0; i < 2; ++i) dv[i]->configWrite16(cp[i] + 0x10, gXpSavedLnk[i]);   // original LNKCTL (ASPM/CLKREQ), upstream first
+		return 2;
+	}
+	const uint32_t capU = dv[0]->configRead32(ls[0] + 4), capD = dv[1]->configRead32(ls[1] + 4);
+	// Both ends: ASPM L1.2 (bit 2) and L1.1 (bit 3), L1 PM substates (bit 4); LTR enabled (DEVCTL2 bit 10); clock PM (LNKCAP bit 18).
+	if (!(capU & capD & (1U << 2)) || !(capU & capD & (1U << 4))) return -4;
+	for (int i = 0; i < 2; ++i) {
+		if (!(dv[i]->configRead16(cp[i] + 0x28) & (1U << 10))) return -5;
+		if (!(dv[i]->configRead32(cp[i] + 0x0C) & (1U << 18))) return -6;
+	}
+	if (!gXpSaved) {
+		for (int i = 0; i < 2; ++i) { gXpSavedLnk[i] = dv[i]->configRead16(cp[i] + 0x10); gXpSavedCtl1[i] = dv[i]->configRead32(ls[i] + 8); gXpSavedCtl2[i] = dv[i]->configRead32(ls[i] + 0xC); }
+		gXpSaved = true;
+	}
+	const uint32_t cmrt = ((capU >> 8) & 0xFF) > ((capD >> 8) & 0xFF) ? ((capU >> 8) & 0xFF) : ((capD >> 8) & 0xFF);
+	const uint32_t tpoCap = xpTpoUs(capU) >= xpTpoUs(capD) ? capU : capD, tpoUs = xpTpoUs(tpoCap);
+	// LTR_L1.2_THRESHOLD = 2 us + Common_Mode_Restore_Time + T_POWER_ON, encoded as value[25:16] x 32^scale[31:29] ns.
+	uint64_t ns = (uint64_t)(2 + cmrt + tpoUs) * 1000; uint32_t scale = 0;
+	while (ns > 0x3FF && scale < 5) { ns = (ns + 31) / 32; ++scale; }
+	const uint32_t thr = ((uint32_t)ns << 16) | (scale << 29);
+	const uint32_t ctl2 = (((tpoCap >> 19) & 0x1F) << 3) | ((tpoCap >> 16) & 3);
+	setL1(1, false); setL1(0, false);                              // ASPM L1 off: downstream, then upstream
+	for (int i = 1; i >= 0; --i) dv[i]->configWrite32(ls[i] + 8, dv[i]->configRead32(ls[i] + 8) & ~0xFU);   // substate enables off
+	for (int i = 0; i < 2; ++i) dv[i]->configWrite32(ls[i] + 0xC, ctl2);                                      // T_POWER_ON, both ports
+	dv[0]->configWrite32(ls[0] + 8, (dv[0]->configRead32(ls[0] + 8) & ~0xFF00U) | (cmrt << 8));               // Common_Mode_Restore_Time, upstream
+	for (int i = 0; i < 2; ++i) dv[i]->configWrite32(ls[i] + 8, (dv[i]->configRead32(ls[i] + 8) & ~0xE3FF0000U) | thr);   // threshold, both
+	const uint32_t en = (1U << 2) | ((capU & capD & (1U << 3)) ? (1U << 3) : 0);   // ASPM L1.2 (+ L1.1 if both support it)
+	for (int i = 0; i < 2; ++i) dv[i]->configWrite32(ls[i] + 8, dv[i]->configRead32(ls[i] + 8) | en);   // enables: upstream, then downstream
+	for (int i = 0; i < 2; ++i) dv[i]->configWrite16(cp[i] + 0x10, (uint16_t)(dv[i]->configRead16(cp[i] + 0x10) | (1U << 8)));   // CLKREQ#
+	setL1(0, true); setL1(1, true);                                // ASPM L1 on: upstream, then downstream
+	return 1;
+}
+static int xpL12Ctl SYSCTL_HANDLER_ARGS {   // sudo sysctl -w debug.hybridpm.l12=1|0
+	int v = gXpL12;
+	int err = SYSCTL_OUT(req, &v, sizeof(v));
+	if (err || !req->newptr) return err;
+	if (proc_suser(req->p) != 0) return EPERM;
+	if ((err = SYSCTL_IN(req, &v, sizeof(v)))) return err;
+	if (v != 0 && v != 1) return EINVAL;
+	gXpL12Status = xpL12Apply(v == 1);
+	if (gXpL12Status > 0) gXpL12 = v;
+	IOLog("HybridPM: NVMe link L1.2 %s -> status %d\n", v ? "enable" : "restore", gXpL12Status);
+	return gXpL12Status > 0 ? 0 : EIO;
+}
 SYSCTL_NODE(_debug, OID_AUTO, hybridpm, CTLFLAG_RW, 0, "HybridPM (XE-PM)");
+SYSCTL_PROC(_debug_hybridpm, OID_AUTO, l1ss, CTLTYPE_STRING | CTLFLAG_RD, nullptr, 0, xpL1ss, "A", "NVMe link L1SS report (root, read only)");
+SYSCTL_PROC(_debug_hybridpm, OID_AUTO, l12, CTLTYPE_INT | CTLFLAG_RW, nullptr, 0, xpL12Ctl, "I", "NVMe link L1.2 experiment: 1 enable, 0 restore (root)");
+SYSCTL_INT(_debug_hybridpm, OID_AUTO, l12_status, CTLFLAG_RD, &gXpL12Status, 0, "last L1.2 result (1 on, 2 restored, <0 refused)");
 SYSCTL_PROC(_debug_hybridpm, OID_AUTO, sensors, CTLTYPE_OPAQUE | CTLFLAG_RD, nullptr, 0, xpSensors, "S", "temperatures and RAPL energy");
 SYSCTL_INT(_debug_hybridpm, OID_AUTO, hwp, CTLFLAG_RW, &gXpHwp, 0, "HWP rescale on hybrid P-cores");
 static int xpEppCtl SYSCTL_HANDLER_ARGS {   // sudo sysctl -w debug.hybridpm.epp=N (live): -1 = XCPM's, else 0..255
@@ -270,6 +390,9 @@ void hpmInstall(KernelPatcher &patcher) {
 	const bool pmVal = PE_parse_boot_argn("hpm", &pmw, sizeof(pmw));
 	sysctl_register_oid(&sysctl__debug_hybridpm);           // the sensors are always there (menu-bar temperature tool)
 	sysctl_register_oid(&sysctl__debug_hybridpm_sensors);
+	sysctl_register_oid(&sysctl__debug_hybridpm_l1ss);
+	sysctl_register_oid(&sysctl__debug_hybridpm_l12);
+	sysctl_register_oid(&sysctl__debug_hybridpm_l12_status);
 	if (checkKernelArgument("-nohpm")) return;
 	gXpOn = true;
 	int e = 0;
