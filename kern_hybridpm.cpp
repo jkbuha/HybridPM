@@ -33,6 +33,9 @@
 #include <Headers/kern_patcher.hpp>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
+#include <IOKit/IOMessage.h>
+#include <IOKit/acpi/IOACPIPlatformDevice.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
 #include <IOKit/pci/IOPCIDevice.h>
 #include <kern/thread_call.h>
 #include <kern/clock.h>
@@ -380,9 +383,132 @@ static int xpPkgLimitCtl SYSCTL_HANDLER_ARGS {   // sudo sysctl -w debug.hybridp
 	IOLog("HybridPM: MSR 0xE2 package C-state limit -> %d\n", v);
 	return 0;
 }
+// ─── Local experiment: raw package/core C-state residency counters (read only) ─────────────────────────────────
+// debug.hybridpm.pkgres = uint64 {version 1, cpus, pkgTsc, PC2 0x60D, PC3 0x3F8, PC6 0x3F9, PC8 0x630, PC10 0x632,
+// then per logical CPU 0..31: {tsc, CC6 0x3FD, CC7 0x3FE}}. Counters tick at the TSC rate; sample twice and divide
+// deltas. Only MSRs Linux turbostat reads on RPL-P P- and E-cores (no PC7 0x3FA / PC9 0x631 on this part).
+static uint64_t gXpRes[8 + 3 * 32]; static volatile int gXpResCpus = 0;
+static void xpResOne(void *) {
+	const int c = cpu_number();
+	if (c < 0 || c >= 32) return;
+	uint64_t *r = gXpRes + 8 + 3 * c;
+	r[0] = __builtin_ia32_rdtsc(); r[1] = xpRdmsr(0x3FD); r[2] = xpRdmsr(0x3FE);
+	if (c == 0) {
+		gXpRes[2] = __builtin_ia32_rdtsc();
+		gXpRes[3] = xpRdmsr(0x60D); gXpRes[4] = xpRdmsr(0x3F8); gXpRes[5] = xpRdmsr(0x3F9);
+		gXpRes[6] = xpRdmsr(0x630); gXpRes[7] = xpRdmsr(0x632);
+	}
+	__sync_fetch_and_add(&gXpResCpus, 1);
+}
+static int xpPkgRes SYSCTL_HANDLER_ARGS {
+	if (proc_suser(req->p) != 0) return EPERM;
+	bzero(gXpRes, sizeof(gXpRes)); gXpResCpus = 0;
+	mp_rendezvous_no_intrs(xpResOne, nullptr);
+	gXpRes[0] = 1; gXpRes[1] = (uint64_t)gXpResCpus;
+	return SYSCTL_OUT(req, gXpRes, sizeof(gXpRes));
+}
+// ─── Local experiment: PCH PMC readout (read only) ──────────────────────────────────────────────────────────────
+// debug.hybridpm.pmc = uint32 {version 1, base, PM_CFG 0x1818, LTR_IGNORE 0x1B0C, SLP_S0 0x1098, PPFEAR 0x1D90/0x1D94,
+// LTR show 0x1B50..0x1C08 (47 dwords), LPM status 0x170C (14), LPM live status 0x1764 (14), LPM_EN 0x179C}.
+// Offsets: Linux intel_pmc_core adl_reg_map (RPL-P). PWRMBASE 0xFE000000 (Linux default; PNP0C02 reservation here).
+static uint32_t gXpPmc[7 + 47 + 14 + 14 + 1];
+static int xpPmc SYSCTL_HANDLER_ARGS {
+	if (proc_suser(req->p) != 0) return EPERM;
+	constexpr uint64_t base = 0xFE000000ULL;
+	bzero(gXpPmc, sizeof(gXpPmc));
+	IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(base, 0x2000, kIODirectionIn);
+	if (!md) return ENOMEM;
+	IOMemoryMap *mm = md->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapInhibitCache | kIOMapReadOnly);
+	if (!mm) { md->release(); return ENOMEM; }
+	const auto va = mm->getVirtualAddress();
+	auto rd = [&](uint32_t off) { return *reinterpret_cast<volatile uint32_t *>(va + off); };
+	unsigned n = 0;
+	gXpPmc[n++] = 1; gXpPmc[n++] = (uint32_t)base;
+	gXpPmc[n++] = rd(0x1818); gXpPmc[n++] = rd(0x1B0C); gXpPmc[n++] = rd(0x1098);
+	gXpPmc[n++] = rd(0x1D90); gXpPmc[n++] = rd(0x1D94);
+	for (uint32_t o = 0x1B50; o <= 0x1C08; o += 4) gXpPmc[n++] = rd(o);
+	for (uint32_t i = 0; i < 14; i++) gXpPmc[n++] = rd(0x170C + 4 * i);
+	for (uint32_t i = 0; i < 14; i++) gXpPmc[n++] = rd(0x1764 + 4 * i);
+	gXpPmc[n++] = rd(0x179C);
+	mm->release(); md->release();
+	return SYSCTL_OUT(req, gXpPmc, sizeof(gXpPmc));
+}
+// ─── Bluetooth reset switch (needs SSDT-BTCTL: \_SB.XBTO with BOFF / BON_ / BSTA) ─────────────────────────────
+// debug.hybridpm.bt: -1 not managed (default, nothing is touched), 0 hold Bluetooth in reset, 1 release it.
+// Boot-arg hpmbt=0|1 sets the initial choice and applies it when XBTO is published (see xpBtPublished).
+// Once set, the choice is re-applied 3 s after every system wake (firmware POST releases the reset on resume).
+// debug.hybridpm.bt_state (read only): 1 reset released (Bluetooth present), 0 held, -1 XBTO not found.
+static volatile int gXpBtWant = -1; static int gXpBtLast = 0;
+static thread_call_t gXpBtCall = nullptr; static IONotifier *gXpBtWake = nullptr;
+static IOACPIPlatformDevice *xpBtDev() {
+	OSDictionary *m = IOService::nameMatching("XBTO0000");
+	if (!m) return nullptr;
+	IOService *s = IOService::waitForMatchingService(m, 100 * 1000 * 1000ULL);   // 100 ms
+	m->release();
+	auto *d = OSDynamicCast(IOACPIPlatformDevice, s);
+	if (!d && s) s->release();
+	return d;   // retained
+}
+static int xpBtState() {
+	IOACPIPlatformDevice *d = xpBtDev();
+	if (!d) return -1;
+	UInt32 v = 0xFF; const IOReturn r = d->evaluateInteger("BSTA", &v);
+	d->release();
+	return (r == kIOReturnSuccess && v <= 1) ? (int)v : -2;
+}
+static int xpBtApply(int want) {
+	if (want != 0 && want != 1) return 0;
+	IOACPIPlatformDevice *d = xpBtDev();
+	if (!d) return -1;
+	UInt32 v = 0; const IOReturn r = d->evaluateInteger(want ? "BON_" : "BOFF", &v);
+	d->release();
+	gXpBtLast = (r == kIOReturnSuccess && v == 1) ? 1 : -2;
+	return gXpBtLast;
+}
+static void xpBtWakeApply(thread_call_param_t, thread_call_param_t) {
+	const int want = gXpBtWant;
+	if (want >= 0) IOLog("HybridPM: Bluetooth %s after wake -> %d\n", want ? "on" : "off", xpBtApply(want));
+}
+// hpmbt=0|1 boot-arg: apply the choice as soon as the XBTO ACPI device is published (platform start,
+// before USB enumeration), so with hpmbt=0 the xHCI never sees the Bluetooth device or sends its LTR.
+static IONotifier *gXpBtPublish = nullptr;
+static bool xpBtPublished(void *, void *, IOService *, IONotifier *) {
+	if (gXpBtWant >= 0 && gXpBtCall) thread_call_enter(gXpBtCall);
+	return true;
+}
+static IOReturn xpBtPower(void *, void *, UInt32 type, IOService *, void *, vm_size_t) {
+	if (type == kIOMessageSystemHasPoweredOn && gXpBtWant >= 0 && gXpBtCall) {
+		uint64_t dl; clock_interval_to_deadline(3, kSecondScale, &dl);
+		thread_call_enter_delayed(gXpBtCall, dl);
+	}
+	return kIOReturnSuccess;
+}
+static int xpBtCtl SYSCTL_HANDLER_ARGS {   // sudo sysctl -w debug.hybridpm.bt=0|1|-1
+	int v = gXpBtWant;
+	int err = SYSCTL_OUT(req, &v, sizeof(v));
+	if (err || !req->newptr) return err;
+	if (proc_suser(req->p) != 0) return EPERM;
+	if ((err = SYSCTL_IN(req, &v, sizeof(v)))) return err;
+	if (v < -1 || v > 1) return EINVAL;
+	if (v >= 0) {
+		const int r = xpBtApply(v);
+		IOLog("HybridPM: Bluetooth %s -> %d\n", v ? "on" : "off", r);
+		if (r != 1) return r == -1 ? ENODEV : EIO;
+	}
+	gXpBtWant = v;
+	return 0;
+}
+static int xpBtStateCtl SYSCTL_HANDLER_ARGS {
+	int v = xpBtState();
+	return SYSCTL_OUT(req, &v, sizeof(v));
+}
 SYSCTL_NODE(_debug, OID_AUTO, hybridpm, CTLFLAG_RW, 0, "HybridPM (XE-PM)");
 SYSCTL_PROC(_debug_hybridpm, OID_AUTO, e2, CTLTYPE_OPAQUE | CTLFLAG_RD, nullptr, 0, xpE2, "S", "per-CPU MSR 0xE2 (root, read only)");
 SYSCTL_PROC(_debug_hybridpm, OID_AUTO, pkglimit, CTLTYPE_INT | CTLFLAG_RW, nullptr, 0, xpPkgLimitCtl, "I", "write MSR 0xE2[3:0] on all CPUs (root, explicit)");
+SYSCTL_PROC(_debug_hybridpm, OID_AUTO, pkgres, CTLTYPE_OPAQUE | CTLFLAG_RD, nullptr, 0, xpPkgRes, "S", "raw package/core C-state residency MSRs (root, read only)");
+SYSCTL_PROC(_debug_hybridpm, OID_AUTO, pmc, CTLTYPE_OPAQUE | CTLFLAG_RD, nullptr, 0, xpPmc, "S", "PCH PMC LTR / power gating readout (root, read only)");
+SYSCTL_PROC(_debug_hybridpm, OID_AUTO, bt, CTLTYPE_INT | CTLFLAG_RW, nullptr, 0, xpBtCtl, "I", "Bluetooth reset: -1 not managed, 0 off (held in reset), 1 on; re-applied after wake (root)");
+SYSCTL_PROC(_debug_hybridpm, OID_AUTO, bt_state, CTLTYPE_INT | CTLFLAG_RD, nullptr, 0, xpBtStateCtl, "I", "Bluetooth reset line: 1 released, 0 held, -1 SSDT-BTCTL missing");
 SYSCTL_PROC(_debug_hybridpm, OID_AUTO, l1ss, CTLTYPE_STRING | CTLFLAG_RD, nullptr, 0, xpL1ss, "A", "NVMe link L1SS report (root, read only)");
 SYSCTL_PROC(_debug_hybridpm, OID_AUTO, l12, CTLTYPE_INT | CTLFLAG_RW, nullptr, 0, xpL12Ctl, "I", "NVMe link L1.2 experiment: 1 enable, 0 restore (root)");
 SYSCTL_INT(_debug_hybridpm, OID_AUTO, l12_status, CTLFLAG_RD, &gXpL12Status, 0, "last L1.2 result (1 on, 2 restored, <0 refused)");
@@ -426,6 +552,20 @@ void hpmInstall(KernelPatcher &patcher) {
 	sysctl_register_oid(&sysctl__debug_hybridpm_l12_status);
 	sysctl_register_oid(&sysctl__debug_hybridpm_e2);
 	sysctl_register_oid(&sysctl__debug_hybridpm_pkglimit);
+	sysctl_register_oid(&sysctl__debug_hybridpm_pkgres);
+	sysctl_register_oid(&sysctl__debug_hybridpm_pmc);
+	sysctl_register_oid(&sysctl__debug_hybridpm_bt);
+	sysctl_register_oid(&sysctl__debug_hybridpm_bt_state);
+	gXpBtCall = thread_call_allocate(xpBtWakeApply, nullptr);
+	gXpBtWake = registerPrioritySleepWakeInterest(xpBtPower, nullptr, nullptr);
+	int bt = -1;
+	if (PE_parse_boot_argn("hpmbt", &bt, sizeof(bt)) && (bt == 0 || bt == 1) && gXpBtCall) {
+		gXpBtWant = bt;
+		if (OSDictionary *m = IOService::nameMatching("XBTO0000")) {
+			gXpBtPublish = IOService::addMatchingNotification(gIOFirstPublishNotification, m, xpBtPublished, nullptr);
+			m->release();
+		}
+	}
 	if (checkKernelArgument("-nohpm")) return;
 	gXpOn = true;
 	int e = 0;
